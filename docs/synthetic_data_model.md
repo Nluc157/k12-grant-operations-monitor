@@ -1,0 +1,243 @@
+# Synthetic Grant Operations Data Model
+
+**Project:** K–12 Grant Operations Monitor  
+**Specification version:** 1.0 — approved design, before data generation  
+**Data classification:** SIMULATED grant, financial, reporting, staffing, and outcome data; real NCES school-reference data only
+
+## 1. Purpose and scope
+
+Simulate a small education nonprofit's school-level tutoring grant portfolio. The dataset supports award tracking, expenditure reconciliation, report compliance, monthly operations, student participation, and data-quality monitoring. All awards and activities are fictional; a connection to a real NCES school **does not mean that school received a grant, spent these funds, employed these tutors, or achieved these outcomes**.
+
+**Portfolio configuration (v1):**
+
+| Parameter | Decision |
+|---|---|
+| Real reference source | Arizona NCES CCD ElSi public schools, **2024–25** (`nces_az_schools`; 2,577 rows) |
+| Eligible pool | Open, regular schools with reported enrollment **at least 100**; includes district and charter schools |
+| Sample | 200 distinct eligible schools, selected reproducibly; **not a representative sample** |
+| Awards | 250 fictional school-level grants: 150 schools receive one grant and 50 receive two different-program grants |
+| Funding year | **FY2026: July 1, 2025–June 30, 2026** (all 250 grants initially share this period) |
+| Monthly records | 12 per grant, July 2025–June 2026: **3,000 records** |
+| Default analysis-as-of date | **October 30, 2026**, for retrospective compliance; earlier historical snapshots allowed |
+| Random seed | `42` (fixed) |
+| Financial precision | Money as integer cents in Python, two-decimal CSV values, BigQuery `NUMERIC` |
+| Source-of-truth principle | Grant amounts live in grants; transaction spending lives in expenditures; attendance counts live in monthly operations; metrics are computed, not independently randomized twice |
+
+**Important time comparison:** NCES enrollment is from 2024–25, while simulated grant activity occurs in 2025–26. The older enrollment figure is only a modeling input, **not** an actual FY2026 school enrollment or grant-program participation count.
+
+## 2. Table inventory and grain
+
+| Table | Type | Grain (one row = ...) | Key | Expected records |
+|---|---|---|---|---:|
+| `nces_az_schools` | Real reference, existing | One NCES school | `school_id` | 2,577 |
+| `synthetic_grants` | Simulated source | One grant awarded to one school | `grant_id` | 250 |
+| `synthetic_expenditures` | Simulated source | One expense transaction charged to one grant | `expenditure_id` | ~2,500–4,000 |
+| `synthetic_reports` | Simulated source | One required report for one grant and reporting period | `report_id` | ~775 |
+| `synthetic_outcomes` | Simulated source | One reported outcome metric on one submitted report | `outcome_id` | ~1,200–1,500 |
+| `synthetic_monthly_operations` | Simulated source | One grant in one calendar month | `metric_id`; also unique (`grant_id`, `reporting_month`) | 3,000 |
+| `vw_grant_monthly_ledger` | BigQuery **derived view**, not input CSV | One grant in one calendar month with reconciled spending and KPIs | (`grant_id`, `reporting_month`) | 3,000 |
+
+**Relationship diagram:**
+
+```text
+nces_az_schools (school_id PK)
+  1 ────< many synthetic_grants (grant_id PK, school_id FK)
+                     ├── 1 ────< many synthetic_expenditures (expenditure_id PK, grant_id FK)
+                     ├── 1 ────< many synthetic_reports (report_id PK, grant_id FK)
+                     │                         └── 1 ────< many synthetic_outcomes (outcome_id PK, report_id FK)
+                     └── 1 ────< 12 synthetic_monthly_operations (metric_id PK, grant_id FK)
+```
+
+**No direct relationship is assumed between a monthly operations row and a report row.** Outcome metrics are connected through `report_id` and report-period dates. The grant is the common parent. Do not join multiple one-to-many child tables directly on `grant_id` without aggregating them first; this causes row multiplication and overstated sums.
+
+## 3. Column schemas
+
+BigQuery types below describe the destination tables. Dates are ISO `YYYY-MM-DD` in CSV; `reporting_month` is the **first day** of its month, not a `YYYY-MM` string. IDs are always strings.
+
+### 3.1 `synthetic_grants`
+
+| Column | BigQuery type | Required | Definition / allowed values |
+|---|---|---|---|
+| `grant_id` | STRING | Yes | Unique ID, `G-0001` through `G-0250`; PK |
+| `school_id` | STRING | Yes | Exact **12-digit** NCES ID; FK to `nces_az_schools.school_id` |
+| `program_area` | STRING | Yes | `Literacy Tutoring`, `Mathematics Tutoring`, `STEM Tutoring`, `College & Career Readiness`, `Specialized Academic Support` |
+| `award_amount` | NUMERIC | Yes | Authorized award, **$75,000–$250,000**, 2 decimal places; positive |
+| `award_date` | DATE | Yes | Fictional award date between April 1 and June 30, 2025 |
+| `start_date` | DATE | Yes | `2025-07-01` |
+| `end_date` | DATE | Yes | `2026-06-30` |
+| `reporting_frequency` | STRING | Yes | `quarterly`, `semiannual`, or `annual` |
+| `target_students` | INT64 | Yes | Planned distinct students to serve during the funding year; positive and <= NCES school enrollment |
+
+**Modeling rules:** Only eligible school IDs may be assigned. Use 150 single-grant and 50 double-grant schools; two grants to a school must have different `program_area` values. Derive `target_students` from approximately 8%–25% of the reference enrollment, capped at 150, with a minimum of 20 (eligible schools have at least 100 students). Targets across multiple grants at the same school **must not be interpreted as unduplicated students**.
+
+### 3.2 `synthetic_expenditures`
+
+| Column | BigQuery type | Required | Definition / allowed values |
+|---|---|---|---|
+| `expenditure_id` | STRING | Yes | Unique transaction ID, e.g. `EXP-000001`; PK |
+| `grant_id` | STRING | Yes | FK to `synthetic_grants.grant_id` |
+| `transaction_date` | DATE | Yes | Actual fictional transaction date, within the grant's funding year |
+| `expense_category` | STRING | Yes | `Tutor Personnel`, `Contracted Services`, `Materials`, `Technology`, `Training`, `Administration` |
+| `amount_spent` | NUMERIC | Yes | Positive expenditure amount, 2 decimal places |
+
+**Modeling rules:** Generate roughly 1–2 transactions in most active months, with fewer in July, December, and June. Target total spending per grant of roughly **65%–95% of award amount**; every clean grant's cumulative expenditures must be <= its award. Expenditures are **not** synonymous with funds disbursed; no disbursement table is modeled in v1. If refunds are added later, introduce an explicit transaction type rather than silently allowing negative expenses.
+
+### 3.3 `synthetic_reports`
+
+| Column | BigQuery type | Required | Definition / allowed values |
+|---|---|---|---|
+| `report_id` | STRING | Yes | Unique report obligation, e.g. `RPT-000001`; PK |
+| `grant_id` | STRING | Yes | FK to `synthetic_grants.grant_id` |
+| `report_type` | STRING | Yes | `quarterly`, `semiannual`, or `annual`; agrees with grant frequency |
+| `period_start` | DATE | Yes | First day of reporting period |
+| `period_end` | DATE | Yes | Last day of reporting period |
+| `due_date` | DATE | Yes | 30 calendar days after `period_end` |
+| `submitted_date` | DATE | No | NULL if not submitted; otherwise on/after `period_end` |
+
+**Reporting periods:** Quarterly reports end September 30, December 31, March 31, and June 30 (four per quarterly grant). Semiannual reports end December 31 and June 30 (two per semiannual grant). Annual reports end June 30 (one per annual grant). Assign approximate frequency mix 60% quarterly / 30% semiannual / 10% annual, yielding **775 reports** at the exact 150/75/25 allocation. Simulate most submissions on time, some 1–45 days late, and approximately 10%–15% missing. Each (`grant_id`, `period_start`, `period_end`) must be unique.
+
+**Report status is derived at analysis time** from `due_date`, `submitted_date`, and a selected `as_of_date`:
+
+- `submitted_on_time`: `submitted_date <= due_date` and submission is on/before the snapshot.
+- `submitted_late`: `submitted_date > due_date` and submission is on/before the snapshot.
+- `overdue`: no submission as of snapshot and `due_date < as_of_date`.
+- `pending`: no submission as of snapshot and `due_date >= as_of_date`.
+
+For a historical snapshot, a submission with `submitted_date > as_of_date` counts as **not yet submitted**, rather than as a completed submission. By October 30, 2026, all v1 FY2026 report deadlines have passed, so `pending` may correctly be **zero**; historical snapshots can show upcoming obligations.
+
+### 3.4 `synthetic_monthly_operations`
+
+| Column | BigQuery type | Required | Definition / allowed values |
+|---|---|---|---|
+| `metric_id` | STRING | Yes | Unique row ID, e.g. `MET-000001`; PK |
+| `grant_id` | STRING | Yes | FK to `synthetic_grants.grant_id` |
+| `reporting_month` | DATE | Yes | First day of the reporting month, July 2025–June 2026 |
+| `activity_status` | STRING | Yes | `active` or `no_sessions` |
+| `active_tutors` | INT64 | Yes | Tutor headcount; **3–15** in active months, **0** in no-session months |
+| `students_served` | INT64 | Yes | Distinct grant-program participants served **during this month**; 0 for no-session months |
+| `student_sessions_scheduled` | INT64 | Yes | Count of student-session opportunities scheduled in the month |
+| `student_sessions_attended` | INT64 | Yes | Count of student-session opportunities actually attended |
+
+**Modeling rules:** Create exactly one row for every (`grant_id`, `reporting_month`) combination (250 × 12). Activity usually peaks August–November and January–May; December is reduced; June/July have zero or sharply reduced programming. When `no_sessions`, tutor and participation counts are zero. When `active`, `students_served > 0`, tutor count is 3–15, scheduled sessions > 0, and `0 <= attended <= scheduled`. Generate attendance mostly at **75%–98%** of scheduled student sessions. Compute attendance as `SAFE_DIVIDE(student_sessions_attended, student_sessions_scheduled)`; return NULL when no sessions. A monthly unique student count cannot be summed across months to calculate distinct annual students.
+
+A tutor caseload indicator can be `students_served / active_tutors` for active months. A value above **30 students per tutor** is an **illustrative review threshold**, not a proven unsafe or legally noncompliant staffing ratio. It is an operational alert, not automatically corrupt data.
+
+### 3.5 `synthetic_outcomes`
+
+| Column | BigQuery type | Required | Definition / allowed values |
+|---|---|---|---|
+| `outcome_id` | STRING | Yes | Unique metric record, e.g. `OUT-000001`; PK |
+| `report_id` | STRING | Yes | FK to `synthetic_reports.report_id` |
+| `metric_name` | STRING | Yes | `attendance_rate` or `assessment_growth_points` |
+| `metric_unit` | STRING | Yes | `ratio` for attendance; `points` for assessment growth |
+| `target_value` | NUMERIC | Yes | Target for metric: e.g. `0.90` attendance or `8.0` assessment points |
+| `actual_value` | NUMERIC | Yes | Simulated measured value; same unit and scale as target |
+
+**Modeling rules:** Create two outcome rows for each **submitted** report, with unique (`report_id`, `metric_name`). For `attendance_rate`, derive actual from **the sums of sessions attended and scheduled across that report's period**, not an unweighted average of monthly rates. When a report period has no scheduled sessions, omit the attendance outcome or store a NULL measurement with a documented missing-data status in a future schema revision; **do not fabricate 0%**. `assessment_growth_points` is fictional simulated assessment progress (for example 0–20 points), not evidence of real causal impact. Do not generate reported outcomes for unsubmitted reports.
+
+### 3.6 `vw_grant_monthly_ledger` (derived BigQuery view)
+
+**Grain:** one `grant_id` + one `reporting_month`. Base rows come from `synthetic_monthly_operations`. Join to `synthetic_grants` for school and award attributes, and to **pre-aggregated** transactions grouped by (`grant_id`, `DATE_TRUNC(transaction_date, MONTH)`).
+
+| Derived column | Definition |
+|---|---|
+| `school_id`, `program_area` | From parent grant |
+| `award_amount` | From parent grant: **repeated for context, not additive across monthly rows** |
+| `monthly_spending` | `COALESCE(SUM(amount_spent), 0)` for the grant and month |
+| `cumulative_spending` | Running sum of monthly spending by grant and month |
+| `remaining_budget` | `award_amount - cumulative_spending` |
+| `budget_utilization_rate` | `SAFE_DIVIDE(cumulative_spending, award_amount)` |
+| `attendance_rate` | `SAFE_DIVIDE(student_sessions_attended, student_sessions_scheduled)` |
+| `students_per_tutor` | `SAFE_DIVIDE(students_served, active_tutors)`; NULL with no tutors |
+
+**Aggregation guardrails:** Never `SUM(award_amount)` from this monthly view to get a portfolio award total; sum grants once from `synthetic_grants`. Never sum `cumulative_spending` across months; use the latest month for each grant, or sum base expenditure transactions. Never join raw expenditures and raw outcomes directly at the grant level and then sum amounts; aggregate each one-to-many fact to the required grain first.
+
+## 4. Generation algorithm and reproducibility
+
+1. Load `data/processed/nces_az_schools_clean.csv` with `school_id` as **string**. Validate schema, uniqueness, 12-digit identifiers, and 2,577 reference records.
+2. Filter for `updated_status = '1-Open'`, `school_type = '1-Regular school'`, `enrollment_data_status = 'reported'`, and `total_students >= 100`; sample 200 unique school IDs using seed `42`.
+3. Assign 250 grants to these schools (150 one-grant schools, 50 two-grant schools), distinct grant IDs and per-school program categories; generate award amounts, targets, dates, and reporting frequency.
+4. Generate monthly operations for all 12 months per grant. Derive sensible staffing and student-session counts, including seasonality and no-session months.
+5. Generate expenditure transactions **within funding dates**, with seasonality and aggregate caps; use cents/decimal money rather than binary floating-point addition.
+6. Generate report obligations from grant reporting frequencies and dates. Simulate on-time, late, and unsubmitted outcomes; calculate report statuses later using `as_of_date`.
+7. Generate two reported outcome metrics per submitted report, deriving attendance from monthly session counts for the applicable period.
+8. Run all clean-data checks **before** writing a validated output. Keep a separate, deterministic injected-error copy for pipeline demonstrations.
+
+All generated IDs are stable, and rerunning with identical inputs and seed should produce identical **data and row order**. Generator should not silently depend on today's date, mutable file ordering, or global random state.
+
+## 5. Business rules and validation matrix
+
+| Check ID | Rule | Type | Expected action |
+|---|---|---|---|
+| DQ-01 | Every primary key is unique and non-NULL | Structural | Reject/quarantine offending rows |
+| DQ-02 | All `school_id` values are 12-digit strings and exist in real NCES data | Referential | Reject invalid grants |
+| DQ-03 | All `grant_id` and `report_id` foreign keys resolve to parents | Referential | Reject orphan child rows |
+| DQ-04 | Exactly 12 unique, consecutive valid monthly records per grant | Completeness | Flag missing/duplicate month |
+| DQ-05 | Award and expenditure amounts are valid positive two-decimal values | Financial-data quality | Reject negative/invalid amounts |
+| DQ-06 | Transaction dates fall inside the linked grant's start/end dates | Temporal | Reject invalid transactions |
+| DQ-07 | Report periods align to frequency and dates; due date = period end + 30 days | Temporal | Flag/reject invalid obligations |
+| DQ-08 | Submitted date is NULL or >= report period end; no logically impossible chronology | Temporal | Flag invalid submissions |
+| DQ-09 | Student/tutor/session counts are nonnegative whole numbers; attended <= scheduled | Operational-data quality | Reject invalid measurements |
+| DQ-10 | For active months: tutors > 0, served > 0, scheduled > 0; no-session months have zeros | Consistency | Flag missing/contradictory reports |
+| DQ-11 | Attendance outcome equals session-weighted rate for matching report period, allowing 0.001 tolerance | Cross-table reconciliation | Flag mismatches |
+| DQ-12 | Total monthly ledger spending reconciles to raw expenditure totals by grant | Cross-table reconciliation | Flag mismatch |
+| OPS-01 | Total expenditures exceed authorized award | Financial exception | Alert finance reviewer; not necessarily a malformed record |
+| OPS-02 | Report is overdue as of selected snapshot | Compliance exception | Alert grants manager |
+| OPS-03 | Students served per tutor > 30 in an active month | Capacity-review alert | Flag for investigation; **not** assert safety/legal violation |
+| OPS-04 | Attendance rate below 75% in an active month | Performance-review alert | Flag for investigation |
+
+**Enforcement:** BigQuery keys are **logical constraints**, not a replacement for application-level enforcement. Implement checks using Python and SQL anti-joins, uniqueness tests, totals, and reconciliation queries. Separate structural errors from legitimate but concerning operational events.
+
+## 6. Controlled anomaly-injection plan
+
+Generate the clean baseline first, then copy records into a **separate simulated incoming layer** and deterministically inject known issues. Never contaminate the clean baseline or the source NCES CSV.
+
+| Anomaly ID | Injected example | Expected detection |
+|---|---|---|
+| A-01 | Duplicate one `expenditure_id` with a second row | DQ-01 duplicate transaction |
+| A-02 | Replace one grant's `school_id` with nonexistent 12-digit ID | DQ-02 invalid NCES foreign key |
+| A-03 | Set one expenditure `amount_spent` to `-100.00` | DQ-05 negative amount |
+| A-04 | Set `active_tutors` to NULL for a month with scheduled sessions | DQ-09/DQ-10 missing required staffing |
+| A-05 | Add a legitimate positive expenditure that puts one grant over award | OPS-01 overspending alert (do not silently delete transaction) |
+| A-06 | Raise monthly participants relative to tutor count past 30 | OPS-03 operational capacity alert |
+
+Overdue submissions are naturally generated operational exceptions; they are not automatically quarantined. Record which rows and values were altered so validation can be tested against known expected findings. The test should assert that injected anomalies are found **without** flooding the baseline with false positives.
+
+## 7. Files, BigQuery objects, and project sequencing
+
+**Generated local CSVs:**
+
+```text
+data/synthetic/clean/synthetic_grants.csv
+data/synthetic/clean/synthetic_expenditures.csv
+data/synthetic/clean/synthetic_reports.csv
+data/synthetic/clean/synthetic_outcomes.csv
+data/synthetic/clean/synthetic_monthly_operations.csv
+
+data/synthetic/incoming/                # Copies with deliberately injected anomalies
+data/validation/synthetic_quality_issues.csv
+data/validation/synthetic_operational_alerts.csv
+```
+
+**Python:** `src/04_generate_synthetic_data.py` generates clean sources and a reproducible incoming/error scenario; a subsequent validation module should create the issue logs.  
+**BigQuery project/dataset:** `my-project-7-5-391917.k12_grant_operations` (load five synthetic source tables; later create `vw_grant_monthly_ledger` and monitoring views).  
+**Repository documentation:** This file specifies schema and rules. Extend the main data dictionary or add a synthetic dictionary when implementation is complete.
+
+**Milestone 3 acceptance criteria:**
+
+- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types.
+- [ ] Exactly 200 selected real school IDs, 250 grants, and 3,000 unique monthly rows.
+- [ ] All baseline primary/foreign-key, date, financial, session-count, and reconciliation checks pass.
+- [ ] The validated baseline is distinct from incoming injected-error files.
+- [ ] Seeded anomalies are individually detected and classified as data-quality errors or operational exceptions.
+- [ ] The derived monthly view has one row per grant-month and reconciles monthly spending to expenditures.
+- [ ] README/dashboard clearly label grant amounts, expenditures, reports, staffing, and outcomes as **synthetic**; avoid implying findings about actual schools.
+
+## 8. Explicit limits and future extensions
+
+- The real NCES sample supports school identifiers and contextual attributes only. **All grant and performance records are fictional** and must never be presented as records from actual schools or nonprofits.
+- Sampling only regular, open schools with sufficient reported enrollment excludes other school types; findings are not representative of all Arizona schools or charter schools.
+- Program participants can appear in multiple months or grants. Monthly `students_served` and grant-level targets cannot be summed into unduplicated annual people counts.
+- The ledger tracks **expenses**, not cash disbursements. A future cash-flow model would need a separate disbursement table.
+- A 2025–26 single-year portfolio supports retrospective reporting; a later second cohort (FY2027) could support actively upcoming deadlines and multiyear trends as of October 2026.
+- No personally identifiable student or staff data will be generated.
