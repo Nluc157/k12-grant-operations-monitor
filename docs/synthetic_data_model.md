@@ -1,7 +1,7 @@
 # Synthetic Grant Operations Data Model
 
 **Project:** K–12 Grant Operations Monitor  
-**Specification version:** 1.0 — approved design, before data generation  
+**Specification version:** 1.2 — grade-aware grant assignments implemented; reproducible random seeds clarified  
 **Data classification:** SIMULATED grant, financial, reporting, staffing, and outcome data; real NCES school-reference data only
 
 ## 1. Purpose and scope
@@ -19,8 +19,8 @@ Simulate a small education nonprofit's school-level tutoring grant portfolio. Th
 | Funding year | **FY2026: July 1, 2025–June 30, 2026** (all 250 grants initially share this period) |
 | Monthly records | 12 per grant, July 2025–June 2026: **3,000 records** |
 | Default analysis-as-of date | **October 30, 2026**, for retrospective compliance; earlier historical snapshots allowed |
-| Random seed | `42` (fixed) |
-| Financial precision | Money as integer cents in Python, two-decimal CSV values, BigQuery `NUMERIC` |
+| Random seeds | `42` for selecting NCES schools with pandas `.sample()`; `2026` for NumPy grant generation with `np.random.default_rng(2026)`. Both fixed for reproducibility. |
+| Financial precision | Grant awards are whole-dollar integers in $1,000 increments in Python/CSV; expenditure amounts will use integer cents internally and two-decimal CSV values; BigQuery `NUMERIC` for all money |
 | Source-of-truth principle | Grant amounts live in grants; transaction spending lives in expenditures; attendance counts live in monthly operations; metrics are computed, not independently randomized twice |
 
 **Important time comparison:** NCES enrollment is from 2024–25, while simulated grant activity occurs in 2025–26. The older enrollment figure is only a modeling input, **not** an actual FY2026 school enrollment or grant-program participation count.
@@ -60,8 +60,8 @@ BigQuery types below describe the destination tables. Dates are ISO `YYYY-MM-DD`
 |---|---|---|---|
 | `grant_id` | STRING | Yes | Unique ID, `G-0001` through `G-0250`; PK |
 | `school_id` | STRING | Yes | Exact **12-digit** NCES ID; FK to `nces_az_schools.school_id` |
-| `program_area` | STRING | Yes | `Literacy Tutoring`, `Mathematics Tutoring`, `STEM Tutoring`, `College & Career Readiness`, `Specialized Academic Support` |
-| `award_amount` | NUMERIC | Yes | Authorized award, **$75,000–$250,000**, 2 decimal places; positive |
+| `program_area` | STRING | Yes | `Literacy Tutoring`, `Mathematics Tutoring`, `STEM Tutoring`, `College & Career Readiness`, `Specialized Academic Support`; grade eligibility applies (see below) |
+| `award_amount` | NUMERIC | Yes | Authorized award, **$75,000–$250,000**, positive; current generator writes whole-dollar integers in **$1,000 increments**; load into BigQuery `NUMERIC` |
 | `award_date` | DATE | Yes | Fictional award date between April 1 and June 30, 2025 |
 | `start_date` | DATE | Yes | `2025-07-01` |
 | `end_date` | DATE | Yes | `2026-06-30` |
@@ -69,6 +69,22 @@ BigQuery types below describe the destination tables. Dates are ISO `YYYY-MM-DD`
 | `target_students` | INT64 | Yes | Planned distinct students to serve during the funding year; positive and <= NCES school enrollment |
 
 **Modeling rules:** Only eligible school IDs may be assigned. Use 150 single-grant and 50 double-grant schools; two grants to a school must have different `program_area` values. Derive `target_students` from approximately 8%–25% of the reference enrollment, capped at 150, with a minimum of 20 (eligible schools have at least 100 students). Targets across multiple grants at the same school **must not be interpreted as unduplicated students**.
+
+**Program-to-grade eligibility (introduced in v1.1, implemented in v1.2):** `College & Career Readiness` can be assigned **only if the linked NCES school's `highest_grade` is one of `9th Grade`, `10th Grade`, `11th Grade`, or `12th Grade`**. These are the exact category strings in the cleaned NCES file. Schools ending at eighth grade or below are not eligible for this program. The other four program areas are currently eligible for any selected school. For a school with two awards, choose two different categories from its allowed set. This is a **synthetic portfolio policy**, not a statement about which grades actual nonprofits may serve. The resulting program counts are random and **not required to be equal**. A more balanced, program-stratified allocation may be a future extension.
+
+**Version 1.2 initial export validation:** The corrected generator first filters out `College & Career Readiness` when a recipient school does not offer grade 9–12, *then* randomly selects the program and generates the program-specific award. The current reproducible output has **250 grants** for **200 schools**, including **13 College & Career Readiness grants**, all meeting the grade rule; total authorized fictional funding is **$36,712,000**. Because the program-selection candidate pools changed, program assignments and dependent award amounts can differ from the pre-correction draft; school IDs, grant IDs, reporting dates/frequencies and target-student values remain unchanged. These counts reflect this particular seed and input file, not mandatory targets for future versions.
+
+**Program-specific award bounds (whole-dollar awards, $1,000 increments):**
+
+| Program area | Minimum award | Maximum award |
+|---|---:|---:|
+| Literacy Tutoring | $75,000 | $180,000 |
+| Mathematics Tutoring | $75,000 | $180,000 |
+| STEM Tutoring | $100,000 | $250,000 |
+| College & Career Readiness | $90,000 | $220,000 |
+| Specialized Academic Support | $100,000 | $230,000 |
+
+For the grants source table, validate these per-program bounds and the $1,000 increment rule. Grant amounts are *awarded dollars*, not expenditures or cash disbursements. Zero decimal places in the present CSV do not imply that downstream expenditures must also be whole-dollar values.
 
 ### 3.2 `synthetic_expenditures`
 
@@ -156,7 +172,7 @@ A tutor caseload indicator can be `students_served / active_tutors` for active m
 
 1. Load `data/processed/nces_az_schools_clean.csv` with `school_id` as **string**. Validate schema, uniqueness, 12-digit identifiers, and 2,577 reference records.
 2. Filter for `updated_status = '1-Open'`, `school_type = '1-Regular school'`, `enrollment_data_status = 'reported'`, and `total_students >= 100`; sample 200 unique school IDs using seed `42`.
-3. Assign 250 grants to these schools (150 one-grant schools, 50 two-grant schools), distinct grant IDs and per-school program categories; generate award amounts, targets, dates, and reporting frequency.
+3. Assign 250 grants to these schools (150 one-grant schools, 50 two-grant schools) and distinct grant IDs. Generate per-school program categories **only from that school’s allowed grade-dependent program pool**; prevent repeated program categories for a school. Use NumPy RNG seed `2026` (separate from pandas sampling seed `42`). Generate positive whole-dollar awards in $1,000 increments within the per-program ranges above; then targets, dates, and reporting frequency.
 4. Generate monthly operations for all 12 months per grant. Derive sensible staffing and student-session counts, including seasonality and no-session months.
 5. Generate expenditure transactions **within funding dates**, with seasonality and aggregate caps; use cents/decimal money rather than binary floating-point addition.
 6. Generate report obligations from grant reporting frequencies and dates. Simulate on-time, late, and unsubmitted outcomes; calculate report statuses later using `as_of_date`.
@@ -181,6 +197,8 @@ All generated IDs are stable, and rerunning with identical inputs and seed shoul
 | DQ-10 | For active months: tutors > 0, served > 0, scheduled > 0; no-session months have zeros | Consistency | Flag missing/contradictory reports |
 | DQ-11 | Attendance outcome equals session-weighted rate for matching report period, allowing 0.001 tolerance | Cross-table reconciliation | Flag mismatches |
 | DQ-12 | Total monthly ledger spending reconciles to raw expenditure totals by grant | Cross-table reconciliation | Flag mismatch |
+| DQ-13 | Every `College & Career Readiness` award belongs to a school whose NCES `highest_grade` is `9th Grade`, `10th Grade`, `11th Grade`, or `12th Grade`; program categories are unique within a school | Business eligibility | Reject/flag invalid grant assignment |
+| DQ-14 | Grant awards match their program-specific bounds and are integer multiples of $1,000 | Financial business rule | Reject invalid award |
 | OPS-01 | Total expenditures exceed authorized award | Financial exception | Alert finance reviewer; not necessarily a malformed record |
 | OPS-02 | Report is overdue as of selected snapshot | Compliance exception | Alert grants manager |
 | OPS-03 | Students served per tutor > 30 in an active month | Capacity-review alert | Flag for investigation; **not** assert safety/legal violation |
@@ -205,10 +223,12 @@ Overdue submissions are naturally generated operational exceptions; they are not
 
 ## 7. Files, BigQuery objects, and project sequencing
 
-**Generated local CSVs:**
+**Generated local CSVs (current grant export and planned downstream files):**
 
 ```text
-data/synthetic/clean/synthetic_grants.csv
+data/synthetic/synthetic_grants.csv     # Current step-8 grant export location
+
+data/synthetic/clean/synthetic_grants.csv     # Optional later curated/validated layer
 data/synthetic/clean/synthetic_expenditures.csv
 data/synthetic/clean/synthetic_reports.csv
 data/synthetic/clean/synthetic_outcomes.csv
@@ -219,15 +239,15 @@ data/validation/synthetic_quality_issues.csv
 data/validation/synthetic_operational_alerts.csv
 ```
 
-**Python:** `src/04_generate_synthetic_data.py` generates clean sources and a reproducible incoming/error scenario; a subsequent validation module should create the issue logs.  
+**Python:** `src/04_generate_synthetic_data.py` currently generates and validates `data/synthetic/synthetic_grants.csv`. Later generator stages will add the other clean sources and a reproducible incoming/error scenario; a subsequent validation module should create the issue logs.  
 **BigQuery project/dataset:** `my-project-7-5-391917.k12_grant_operations` (load five synthetic source tables; later create `vw_grant_monthly_ledger` and monitoring views).  
 **Repository documentation:** This file specifies schema and rules. Extend the main data dictionary or add a synthetic dictionary when implementation is complete.
 
 **Milestone 3 acceptance criteria:**
 
-- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types.
+- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types; the grants export can be moved into `clean/` after the full pipeline is organized.
 - [ ] Exactly 200 selected real school IDs, 250 grants, and 3,000 unique monthly rows.
-- [ ] All baseline primary/foreign-key, date, financial, session-count, and reconciliation checks pass.
+- [ ] All baseline primary/foreign-key, grade/program eligibility, date, financial, session-count, and reconciliation checks pass.
 - [ ] The validated baseline is distinct from incoming injected-error files.
 - [ ] Seeded anomalies are individually detected and classified as data-quality errors or operational exceptions.
 - [ ] The derived monthly view has one row per grant-month and reconciles monthly spending to expenditures.
