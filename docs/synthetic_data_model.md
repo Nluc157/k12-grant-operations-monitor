@@ -1,7 +1,7 @@
 # Synthetic Grant Operations Data Model
 
 **Project:** K–12 Grant Operations Monitor  
-**Specification version:** 1.2 — grade-aware grant assignments implemented; reproducible random seeds clarified  
+**Specification version:** 1.3 — grant, expenditure, and compliance-report generators implemented; finalized CSV schemas and validation results documented  
 **Data classification:** SIMULATED grant, financial, reporting, staffing, and outcome data; real NCES school-reference data only
 
 ## 1. Purpose and scope
@@ -18,9 +18,9 @@ Simulate a small education nonprofit's school-level tutoring grant portfolio. Th
 | Awards | 250 fictional school-level grants: 150 schools receive one grant and 50 receive two different-program grants |
 | Funding year | **FY2026: July 1, 2025–June 30, 2026** (all 250 grants initially share this period) |
 | Monthly records | 12 per grant, July 2025–June 2026: **3,000 records** |
-| Default analysis-as-of date | **October 30, 2026**, for retrospective compliance; earlier historical snapshots allowed |
-| Random seeds | `42` for selecting NCES schools with pandas `.sample()`; `2026` for NumPy grant generation with `np.random.default_rng(2026)`. Both fixed for reproducibility. |
-| Financial precision | Grant awards are whole-dollar integers in $1,000 increments in Python/CSV; expenditure amounts will use integer cents internally and two-decimal CSV values; BigQuery `NUMERIC` for all money |
+| Compliance CSV snapshot date | **November 1, 2026** (fixed `as_of_date` in all 775 rows); earlier/later snapshots require recalculating time-dependent compliance fields |
+| Random seeds | `42` for pandas NCES school sampling; NumPy seeds `2026` for grants, `2027` for expenditures, and `2028` for compliance submissions. Each generator is deterministic for unchanged inputs and code. |
+| Financial precision | Grant awards are whole-dollar integers in $1,000 increments. Expenditures use integer cents internally and two-decimal CSV values, with round-trip precision checks; BigQuery `NUMERIC` for money. |
 | Source-of-truth principle | Grant amounts live in grants; transaction spending lives in expenditures; attendance counts live in monthly operations; metrics are computed, not independently randomized twice |
 
 **Important time comparison:** NCES enrollment is from 2024–25, while simulated grant activity occurs in 2025–26. The older enrollment figure is only a modeling input, **not** an actual FY2026 school enrollment or grant-program participation count.
@@ -30,9 +30,9 @@ Simulate a small education nonprofit's school-level tutoring grant portfolio. Th
 | Table | Type | Grain (one row = ...) | Key | Expected records |
 |---|---|---|---|---:|
 | `nces_az_schools` | Real reference, existing | One NCES school | `school_id` | 2,577 |
-| `synthetic_grants` | Simulated source | One grant awarded to one school | `grant_id` | 250 |
-| `synthetic_expenditures` | Simulated source | One expense transaction charged to one grant | `expenditure_id` | ~2,500–4,000 |
-| `synthetic_reports` | Simulated source | One required report for one grant and reporting period | `report_id` | ~775 |
+| `synthetic_grants` | Simulated source, generated | One grant awarded to one school | `grant_id` | **250** |
+| `synthetic_expenditures` | Simulated source, generated | One expense transaction charged to one grant | `expenditure_id` | **3,238** |
+| `synthetic_reports` | Simulated source, generated | One required report for one grant and reporting period | `report_id` | **775** |
 | `synthetic_outcomes` | Simulated source | One reported outcome metric on one submitted report | `outcome_id` | ~1,200–1,500 |
 | `synthetic_monthly_operations` | Simulated source | One grant in one calendar month | `metric_id`; also unique (`grant_id`, `reporting_month`) | 3,000 |
 | `vw_grant_monthly_ledger` | BigQuery **derived view**, not input CSV | One grant in one calendar month with reconciled spending and KPIs | (`grant_id`, `reporting_month`) | 3,000 |
@@ -96,30 +96,42 @@ For the grants source table, validate these per-program bounds and the $1,000 in
 | `expense_category` | STRING | Yes | `Tutor Personnel`, `Contracted Services`, `Materials`, `Technology`, `Training`, `Administration` |
 | `amount_spent` | NUMERIC | Yes | Positive expenditure amount, 2 decimal places |
 
-**Modeling rules:** Generate roughly 1–2 transactions in most active months, with fewer in July, December, and June. Target total spending per grant of roughly **65%–95% of award amount**; every clean grant's cumulative expenditures must be <= its award. Expenditures are **not** synonymous with funds disbursed; no disbursement table is modeled in v1. If refunds are added later, introduce an explicit transaction type rather than silently allowing negative expenses.
+**Implemented generator:** `src/05_generate_synthetic_expenditures.py` uses NumPy seed `2027` and generates **3,238 transactions** (10–16 per grant), with weighted expense categories and seasonal monthly allocation. Each grant's simulated spending is targeted at **65%–95% of its award**; validated cumulative spending is <= the award. Actual exported portfolio expenditure total: **$29,308,723.42**, against **$36,712,000** in awards (approximately **79.8%** utilization). Monetary calculations use integer cents, and the CSV is reloaded to verify round-trip precision. Expenditures are **not** synonymous with funds disbursed; no disbursement table is modeled in v1. If refunds are added later, introduce an explicit transaction type rather than silently allowing negative expenses.
 
-### 3.3 `synthetic_reports`
+### 3.3 \`synthetic_reports\`
+
+**Implementation status:** complete; generated by \`src/06_generate_synthetic_reports.py\` and exported to \`data/synthetic/synthetic_reports.csv\`. One row represents one required reporting obligation for one grant and period, whether or not a submission was received.
 
 | Column | BigQuery type | Required | Definition / allowed values |
 |---|---|---|---|
-| `report_id` | STRING | Yes | Unique report obligation, e.g. `RPT-000001`; PK |
-| `grant_id` | STRING | Yes | FK to `synthetic_grants.grant_id` |
-| `report_type` | STRING | Yes | `quarterly`, `semiannual`, or `annual`; agrees with grant frequency |
-| `period_start` | DATE | Yes | First day of reporting period |
-| `period_end` | DATE | Yes | Last day of reporting period |
-| `due_date` | DATE | Yes | 30 calendar days after `period_end` |
-| `submitted_date` | DATE | No | NULL if not submitted; otherwise on/after `period_end` |
+| \`report_id\` | STRING | Yes | Unique ID, \`RPT-0001\` through \`RPT-0775\`; PK |
+| \`grant_id\` | STRING | Yes | FK to \`synthetic_grants.grant_id\` |
+| \`period_start\` | DATE | Yes | First day of the required reporting period |
+| \`period_end\` | DATE | Yes | Last day of the required reporting period |
+| \`due_date\` | DATE | Yes | Exactly 30 calendar days after \`period_end\` |
+| \`submission_date\` | DATE | No | Actual simulated submission date; NULL if never submitted |
+| \`report_status\` | STRING | Yes | Computed at the snapshot: \`On Time\`, \`Late\`, \`Overdue\`, or \`Pending\` |
+| \`days_late\` | INT64 | Yes | Zero for on-time/pending reports; positive elapsed days for late/overdue reports (see below) |
+| \`as_of_date\` | DATE | Yes | Fixed compliance evaluation date, \`2026-11-01\` in this export |
 
-**Reporting periods:** Quarterly reports end September 30, December 31, March 31, and June 30 (four per quarterly grant). Semiannual reports end December 31 and June 30 (two per semiannual grant). Annual reports end June 30 (one per annual grant). Assign approximate frequency mix 60% quarterly / 30% semiannual / 10% annual, yielding **775 reports** at the exact 150/75/25 allocation. Simulate most submissions on time, some 1–45 days late, and approximately 10%–15% missing. Each (`grant_id`, `period_start`, `period_end`) must be unique.
+**Reporting obligations:** Source-grant frequencies define 150 quarterly grants × 4 reports = **600**, 75 semiannual grants × 2 = **150**, and 25 annual grants × 1 = **25**, for **775 total required reports across 250 grants**. Reporting periods are consecutive, nonoverlapping, and cover **July 1, 2025–June 30, 2026** for each grant. Quarterly periods end September 30, December 31, March 31, and June 30; semiannual periods end December 31 and June 30; annual periods end June 30. Each (\`grant_id\`, \`period_start\`, \`period_end\`) combination must be unique. The CSV omits a redundant \`report_type\` column: frequency is available by joining \`grant_id\` to \`synthetic_grants.reporting_frequency\`.
 
-**Report status is derived at analysis time** from `due_date`, `submitted_date`, and a selected `as_of_date`:
+**Deadline policy:** For this fictional portfolio, \`due_date = period_end + 30 calendar days\`, regardless of frequency. This is an illustrative synthetic rule, **not a universal real-world grant requirement**.
 
-- `submitted_on_time`: `submitted_date <= due_date` and submission is on/before the snapshot.
-- `submitted_late`: `submitted_date > due_date` and submission is on/before the snapshot.
-- `overdue`: no submission as of snapshot and `due_date < as_of_date`.
-- `pending`: no submission as of snapshot and `due_date >= as_of_date`.
+**Submission simulation:** NumPy \`np.random.default_rng(2028)\` assigns scenarios with probabilities **80% on time**, **13% late**, and **7% missing**. On-time submissions occur 1–30 days after the period end; late submissions occur 1–45 days after the deadline; missing submissions have NULL \`submission_date\`. The actual seeded output is **616 On Time (79.5%)**, **100 Late (12.9%)**, and **59 Overdue (7.6%)**. These rates are modeling assumptions, not observed statistics from real schools.
 
-For a historical snapshot, a submission with `submitted_date > as_of_date` counts as **not yet submitted**, rather than as a completed submission. By October 30, 2026, all v1 FY2026 report deadlines have passed, so `pending` may correctly be **zero**; historical snapshots can show upcoming obligations.
+**Snapshot status logic:**
+
+- \`On Time\`: submitted on/before \`due_date\`.
+- \`Late\`: submitted after \`due_date\`.
+- \`Overdue\`: no submission received and \`due_date < as_of_date\`.
+- \`Pending\`: no submission received and \`due_date >= as_of_date\`.
+
+All simulated submissions in the current export occurred by **November 1, 2026**, and every deadline passed before that date. Therefore the export contains **zero Pending** reports. The stored \`report_status\` is a **derived snapshot**, not a permanently current state. For an earlier historical snapshot, filter out submissions after the chosen \`as_of_date\` before reclassifying; otherwise look-ahead bias would incorrectly count future submissions as already received.
+
+**Days-late calculation:** \`0\` for \`On Time\` and \`Pending\`; \`(submission_date - due_date).days\` for \`Late\`; \`(as_of_date - due_date).days\` for \`Overdue\`. In the saved snapshot, late-submitted reports average **22.9 days** (maximum **45**) and overdue reports average **204.8 days** (maximum **367**). The \`days_late\` value for an overdue report becomes stale if the analysis date changes, so recalculate it for real-time monitoring.
+
+**Validation:** The generator checks source grant counts and IDs, 775 unique report IDs, all 250 referenced grants, expected per-grant report counts, valid period ordering, the 30-day deadline rule, submission chronology, calculated statuses and lateness ranges, and the fixed evaluation date. It exports **775 rows × 9 columns**, then reloads the CSV and confirms IDs, foreign keys, the **616/100/59** classification, **59 intentionally blank submission dates**, saved \`days_late\`, and \`as_of_date\`.
 
 ### 3.4 `synthetic_monthly_operations`
 
@@ -173,11 +185,11 @@ A tutor caseload indicator can be `students_served / active_tutors` for active m
 1. Load `data/processed/nces_az_schools_clean.csv` with `school_id` as **string**. Validate schema, uniqueness, 12-digit identifiers, and 2,577 reference records.
 2. Filter for `updated_status = '1-Open'`, `school_type = '1-Regular school'`, `enrollment_data_status = 'reported'`, and `total_students >= 100`; sample 200 unique school IDs using seed `42`.
 3. Assign 250 grants to these schools (150 one-grant schools, 50 two-grant schools) and distinct grant IDs. Generate per-school program categories **only from that school’s allowed grade-dependent program pool**; prevent repeated program categories for a school. Use NumPy RNG seed `2026` (separate from pandas sampling seed `42`). Generate positive whole-dollar awards in $1,000 increments within the per-program ranges above; then targets, dates, and reporting frequency.
-4. Generate monthly operations for all 12 months per grant. Derive sensible staffing and student-session counts, including seasonality and no-session months.
-5. Generate expenditure transactions **within funding dates**, with seasonality and aggregate caps; use cents/decimal money rather than binary floating-point addition.
-6. Generate report obligations from grant reporting frequencies and dates. Simulate on-time, late, and unsubmitted outcomes; calculate report statuses later using `as_of_date`.
-7. Generate two reported outcome metrics per submitted report, deriving attendance from monthly session counts for the applicable period.
-8. Run all clean-data checks **before** writing a validated output. Keep a separate, deterministic injected-error copy for pipeline demonstrations.
+4. **Completed:** Generate expenditure transactions within funding dates using seed `2027`, seasonal distribution, and integer-cent money; validate award-level caps and CSV round-trip precision.
+5. **Completed:** Generate report obligations from grant frequencies and dates; simulate on-time, late, and unsubmitted scenarios with seed `2028`; calculate status and days late as of `2026-11-01`; export and reload for validation.
+6. **Planned:** Generate monthly operations for all 12 months per grant. Derive sensible staffing and student-session counts, including seasonality and no-session months.
+7. **Planned:** Generate two outcome metrics per submitted report, deriving attendance from monthly session counts for the matching period.
+8. Run all clean-data checks **before** writing each validated output. Keep a separate, deterministic injected-error copy for pipeline demonstrations.
 
 All generated IDs are stable, and rerunning with identical inputs and seed should produce identical **data and row order**. Generator should not silently depend on today's date, mutable file ordering, or global random state.
 
@@ -192,13 +204,14 @@ All generated IDs are stable, and rerunning with identical inputs and seed shoul
 | DQ-05 | Award and expenditure amounts are valid positive two-decimal values | Financial-data quality | Reject negative/invalid amounts |
 | DQ-06 | Transaction dates fall inside the linked grant's start/end dates | Temporal | Reject invalid transactions |
 | DQ-07 | Report periods align to frequency and dates; due date = period end + 30 days | Temporal | Flag/reject invalid obligations |
-| DQ-08 | Submitted date is NULL or >= report period end; no logically impossible chronology | Temporal | Flag invalid submissions |
+| DQ-08 | `submission_date` is NULL or after `period_end`; no logically impossible chronology | Temporal | Flag invalid submissions |
 | DQ-09 | Student/tutor/session counts are nonnegative whole numbers; attended <= scheduled | Operational-data quality | Reject invalid measurements |
 | DQ-10 | For active months: tutors > 0, served > 0, scheduled > 0; no-session months have zeros | Consistency | Flag missing/contradictory reports |
 | DQ-11 | Attendance outcome equals session-weighted rate for matching report period, allowing 0.001 tolerance | Cross-table reconciliation | Flag mismatches |
 | DQ-12 | Total monthly ledger spending reconciles to raw expenditure totals by grant | Cross-table reconciliation | Flag mismatch |
 | DQ-13 | Every `College & Career Readiness` award belongs to a school whose NCES `highest_grade` is `9th Grade`, `10th Grade`, `11th Grade`, or `12th Grade`; program categories are unique within a school | Business eligibility | Reject/flag invalid grant assignment |
 | DQ-14 | Grant awards match their program-specific bounds and are integer multiples of $1,000 | Financial business rule | Reject invalid award |
+| DQ-15 | Report status and `days_late` agree with dates and `as_of_date`; no duplicate grant-period obligations | Compliance consistency | Flag incorrectly classified or duplicate reports |
 | OPS-01 | Total expenditures exceed authorized award | Financial exception | Alert finance reviewer; not necessarily a malformed record |
 | OPS-02 | Report is overdue as of selected snapshot | Compliance exception | Alert grants manager |
 | OPS-03 | Students served per tutor > 30 in an active month | Capacity-review alert | Flag for investigation; **not** assert safety/legal violation |
@@ -223,29 +236,44 @@ Overdue submissions are naturally generated operational exceptions; they are not
 
 ## 7. Files, BigQuery objects, and project sequencing
 
-**Generated local CSVs (current grant export and planned downstream files):**
+**Completed generated files (clean synthetic baseline):**
 
-```text
-data/synthetic/synthetic_grants.csv     # Current step-8 grant export location
+\`\`\`text
+data/synthetic/synthetic_grants.csv          # 250 rows; 9 columns
+data/synthetic/synthetic_expenditures.csv    # 3,238 rows; 5 columns
+data/synthetic/synthetic_reports.csv         # 775 rows; 9 columns
+\`\`\`
 
-data/synthetic/clean/synthetic_grants.csv     # Optional later curated/validated layer
-data/synthetic/clean/synthetic_expenditures.csv
-data/synthetic/clean/synthetic_reports.csv
-data/synthetic/clean/synthetic_outcomes.csv
-data/synthetic/clean/synthetic_monthly_operations.csv
+**Generators:**
 
-data/synthetic/incoming/                # Copies with deliberately injected anomalies
+\`\`\`text
+src/04_generate_synthetic_data.py             # Grants, pandas seed 42; NumPy seed 2026
+src/05_generate_synthetic_expenditures.py     # Expenditure transactions, seed 2027
+src/06_generate_synthetic_reports.py          # Reporting obligations/compliance, seed 2028
+\`\`\`
+
+**Planned files/layers:**
+
+\`\`\`text
+data/synthetic/synthetic_monthly_operations.csv
+data/synthetic/synthetic_outcomes.csv
+
+data/synthetic/incoming/                  # Separate deliberately modified/error examples
 data/validation/synthetic_quality_issues.csv
 data/validation/synthetic_operational_alerts.csv
-```
+\`\`\`
 
-**Python:** `src/04_generate_synthetic_data.py` currently generates and validates `data/synthetic/synthetic_grants.csv`. Later generator stages will add the other clean sources and a reproducible incoming/error scenario; a subsequent validation module should create the issue logs.  
-**BigQuery project/dataset:** `my-project-7-5-391917.k12_grant_operations` (load five synthetic source tables; later create `vw_grant_monthly_ledger` and monitoring views).  
-**Repository documentation:** This file specifies schema and rules. Extend the main data dictionary or add a synthetic dictionary when implementation is complete.
+The current baseline CSVs live directly under \`data/synthetic/\`; any future \`clean/\` curated subfolder would be an optional explicit reorganization, **not the current export location**.
+
+**BigQuery project/dataset:** \`my-project-7-5-391917.k12_grant_operations\` (the five synthetic source tables are planned for loading; later create \`vw_grant_monthly_ledger\` and monitoring views).
+
+**Repository documentation:** This file specifies schemas and rules. Extend the main data dictionary or add a synthetic dictionary as remaining tables are implemented.
+
+**Current Milestone 3 progress: 3 of 5 synthetic source datasets generated, exported, and validated** (grants, expenditures, compliance reports). Monthly operations and outcomes remain planned. This milestone is **not yet fully complete**.
 
 **Milestone 3 acceptance criteria:**
 
-- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types; the grants export can be moved into `clean/` after the full pipeline is organized.
+- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types.
 - [ ] Exactly 200 selected real school IDs, 250 grants, and 3,000 unique monthly rows.
 - [ ] All baseline primary/foreign-key, grade/program eligibility, date, financial, session-count, and reconciliation checks pass.
 - [ ] The validated baseline is distinct from incoming injected-error files.
@@ -259,5 +287,5 @@ data/validation/synthetic_operational_alerts.csv
 - Sampling only regular, open schools with sufficient reported enrollment excludes other school types; findings are not representative of all Arizona schools or charter schools.
 - Program participants can appear in multiple months or grants. Monthly `students_served` and grant-level targets cannot be summed into unduplicated annual people counts.
 - The ledger tracks **expenses**, not cash disbursements. A future cash-flow model would need a separate disbursement table.
-- A 2025–26 single-year portfolio supports retrospective reporting; a later second cohort (FY2027) could support actively upcoming deadlines and multiyear trends as of October 2026.
+- A 2025–26 single-year portfolio supports retrospective reporting; a later second cohort (FY2027) could support actively upcoming deadlines and multiyear trends as of November 2026.
 - No personally identifiable student or staff data will be generated.
