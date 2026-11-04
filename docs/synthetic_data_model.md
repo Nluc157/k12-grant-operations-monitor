@@ -1,7 +1,7 @@
 # Synthetic Grant Operations Data Model
 
 **Project:** K–12 Grant Operations Monitor  
-**Specification version:** 1.3 — grant, expenditure, and compliance-report generators implemented; finalized CSV schemas and validation results documented  
+**Specification version:** 1.4 — all five synthetic datasets implemented, exported, and validated; operational and outcome simulation methods and actual output results documented  
 **Data classification:** SIMULATED grant, financial, reporting, staffing, and outcome data; real NCES school-reference data only
 
 ## 1. Purpose and scope
@@ -19,7 +19,7 @@ Simulate a small education nonprofit's school-level tutoring grant portfolio. Th
 | Funding year | **FY2026: July 1, 2025–June 30, 2026** (all 250 grants initially share this period) |
 | Monthly records | 12 per grant, July 2025–June 2026: **3,000 records** |
 | Compliance CSV snapshot date | **November 1, 2026** (fixed `as_of_date` in all 775 rows); earlier/later snapshots require recalculating time-dependent compliance fields |
-| Random seeds | `42` for pandas NCES school sampling; NumPy seeds `2026` for grants, `2027` for expenditures, and `2028` for compliance submissions. Each generator is deterministic for unchanged inputs and code. |
+| Random seeds | `42` for pandas NCES school sampling; NumPy seeds `2026` for grants, `2027` for expenditures, `2028` for compliance submissions, `2029` for monthly operations, and `2030` for student outcomes. Each generator is deterministic for unchanged inputs and code. |
 | Financial precision | Grant awards are whole-dollar integers in $1,000 increments. Expenditures use integer cents internally and two-decimal CSV values, with round-trip precision checks; BigQuery `NUMERIC` for money. |
 | Source-of-truth principle | Grant amounts live in grants; transaction spending lives in expenditures; attendance counts live in monthly operations; metrics are computed, not independently randomized twice |
 
@@ -33,8 +33,8 @@ Simulate a small education nonprofit's school-level tutoring grant portfolio. Th
 | `synthetic_grants` | Simulated source, generated | One grant awarded to one school | `grant_id` | **250** |
 | `synthetic_expenditures` | Simulated source, generated | One expense transaction charged to one grant | `expenditure_id` | **3,238** |
 | `synthetic_reports` | Simulated source, generated | One required report for one grant and reporting period | `report_id` | **775** |
-| `synthetic_outcomes` | Simulated source | One reported outcome metric on one submitted report | `outcome_id` | ~1,200–1,500 |
-| `synthetic_monthly_operations` | Simulated source | One grant in one calendar month | `metric_id`; also unique (`grant_id`, `reporting_month`) | 3,000 |
+| `synthetic_outcomes` | Simulated source, generated | One reported outcome metric on one submitted report | `outcome_id` | **1,432** |
+| `synthetic_monthly_operations` | Simulated source, generated | One grant in one calendar month | `metric_id`; also unique (`grant_id`, `reporting_month`) | **3,000** |
 | `vw_grant_monthly_ledger` | BigQuery **derived view**, not input CSV | One grant in one calendar month with reconciled spending and KPIs | (`grant_id`, `reporting_month`) | 3,000 |
 
 **Relationship diagram:**
@@ -48,7 +48,7 @@ nces_az_schools (school_id PK)
                      └── 1 ────< 12 synthetic_monthly_operations (metric_id PK, grant_id FK)
 ```
 
-**No direct relationship is assumed between a monthly operations row and a report row.** Outcome metrics are connected through `report_id` and report-period dates. The grant is the common parent. Do not join multiple one-to-many child tables directly on `grant_id` without aggregating them first; this causes row multiplication and overstated sums.
+**There is no direct foreign key from a monthly operations row to a report row.** Attendance outcomes are computed by joining reports to grant-month activity on `grant_id`, then restricting activity to the report's `period_start`–`period_end`. Outcome records are connected to reports through `report_id`. The grant is the common parent. Do not join multiple one-to-many child tables directly on `grant_id` without aggregating them first; this causes row multiplication and overstated sums.
 
 ## 3. Column schemas
 
@@ -150,6 +150,10 @@ All simulated submissions in the current export occurred by **November 1, 2026**
 
 A tutor caseload indicator can be `students_served / active_tutors` for active months. A value above **30 students per tutor** is an **illustrative review threshold**, not a proven unsafe or legally noncompliant staffing ratio. It is an operational alert, not automatically corrupt data.
 
+**Implemented generator and actual export:** `src/07_generate_synthetic_monthly_operations.py` uses `np.random.default_rng(2029)`. It generates all **3,000 grant-month rows**: **2,396 `active`** and **604 `no_sessions`**. Active-month participation depends on `target_students`, a month-specific seasonal factor, and random variation. July, June, and December have lower service probabilities; occasional inactive months can also occur during the academic year. For an active month, simulated staffing uses roughly 10–18 monthly participants per tutor (bounded at 3–15 tutors), scheduled student-sessions use **2–6 sessions per monthly participant**, and attended student-sessions use a sampled **78%–96%** attendance fraction, constrained to **75%–98%**. All four operational counts are zero for a `no_sessions` month.
+
+The exported portfolio contains **651,380 scheduled student-sessions** and **566,547 attended student-sessions**, equivalent to **86.98% overall session-weighted attendance** across the full 2025–26 grant-year activity. `students_served` is distinct **within a grant-month**, not across months or grants; the same person may recur. Similarly, summing monthly tutor headcounts is not a unique annual tutor count. Session counts represent **student-session attendance opportunities**, not necessarily distinct group-class meetings. The generator validates one row per grant-month, reference grant IDs, fiscal dates, status/count consistency, attendance bounds, and CSV round-trip integrity.
+
 ### 3.5 `synthetic_outcomes`
 
 | Column | BigQuery type | Required | Definition / allowed values |
@@ -159,9 +163,50 @@ A tutor caseload indicator can be `students_served / active_tutors` for active m
 | `metric_name` | STRING | Yes | `attendance_rate` or `assessment_growth_points` |
 | `metric_unit` | STRING | Yes | `ratio` for attendance; `points` for assessment growth |
 | `target_value` | NUMERIC | Yes | Target for metric: e.g. `0.90` attendance or `8.0` assessment points |
-| `actual_value` | NUMERIC | Yes | Simulated measured value; same unit and scale as target |
+| `actual_value` | NUMERIC | Yes | Derived attendance ratio or fictional simulated growth; same unit and scale as its target |
 
-**Modeling rules:** Create two outcome rows for each **submitted** report, with unique (`report_id`, `metric_name`). For `attendance_rate`, derive actual from **the sums of sessions attended and scheduled across that report's period**, not an unweighted average of monthly rates. When a report period has no scheduled sessions, omit the attendance outcome or store a NULL measurement with a documented missing-data status in a future schema revision; **do not fabricate 0%**. `assessment_growth_points` is fictional simulated assessment progress (for example 0–20 points), not evidence of real causal impact. Do not generate reported outcomes for unsubmitted reports.
+**Implemented generator:** `src/08_generate_synthetic_outcomes.py` uses `np.random.default_rng(2030)`. The export contains **1,432 rows = 716 submitted reports × two metrics**. Of the 775 required reports, **616 were On Time**, **100 were Late** (both receive outcomes), and **59 were Overdue/unsubmitted** (no outcomes). There are **554 quarterly**, **140 semiannual**, and **22 annual** submitted reports. **246 of 250** grants have at least one submitted report; four grants have no outcome records because they have no submitted reports. Each (`report_id`, `metric_name`) pair is unique, and `metric_unit` is `ratio` for `attendance_rate` and `points` for `assessment_growth_points`.
+
+**Attendance is derived, not independently simulated:** For a submitted report, take monthly operations belonging to its `grant_id` within the inclusive reporting period and compute
+
+```text
+actual attendance_rate = SUM(student_sessions_attended)
+                       / SUM(student_sessions_scheduled)
+```
+
+Use session-weighted totals rather than an unweighted mean of monthly percentages. Values are rounded to **four decimal places** for export; the fixed illustrative target is `0.90` (90%). All **716** current submitted reporting periods have a positive scheduled-session denominator and complete monthly coverage; all 716 saved attendance values reconcile with the underlying records after rounding. The current generator **fails validation** if any submitted report period has zero scheduled sessions; that edge case must be explicitly modeled as missing/undefined in a future extension, **not as 0% attendance**.
+
+**Academic assessment growth is simulated:** This model does **not** have student-level pre/post test scores. `assessment_growth_points` is a fictional report-level average improvement on an unspecified assessment scale. The fixed illustrative target is **8.0 points**. The generator establishes a **moderate positive relationship** between a report's derived attendance and its simulated assessment growth, while including persistent grant-level and report-level variation:
+
+```text
+growth_raw = 8.5 + 0.40 × (attendance_percent - 87.0)
+                   + grant_effect + duration_effect + report_noise
+grant_effect    ~ Normal(0, 1.5 points)
+report_noise    ~ Normal(0, 2.5 points)
+duration_effect = 0.0 for 3-month reports
+                = 0.8 for 6-month reports
+                = 1.4 for 12-month reports
+actual growth   = round(clip(growth_raw, 0, 20), 1)
+```
+
+Here `attendance_percent = 100 × attendance_rate`; consequently a **one-percentage-point** increase in attendance changes expected simulated growth by **0.40 assessment points**, holding the other terms constant. The grant effect is sampled **once per grant** and reused for its submitted reports. Noise is sampled once per report. Period-duration adjustments, coefficients, 0–20 bounds, 8-point target, and the assessment scale are **chosen synthetic assumptions**, not estimated effects or validated educational benchmarks. Truncation at 0 and 20 can concentrate results at those limits.
+
+**Actual exported outcome summary (716 report pairs):**
+
+| Metric | Result |
+|---|---:|
+| Mean report-level attendance (unweighted across reports) | **86.85%** |
+| Overall session-weighted attendance within submitted reporting periods | **about 86.9%** |
+| Mean simulated assessment growth | **8.58 points** |
+| Pearson correlation, attendance vs. growth | **+0.369** |
+| Squared Pearson correlation (`r²`; descriptive, not causal) | **about 0.136** |
+| Reports meeting attendance target (≥90%) | **140 / 716 (19.6%)** |
+| Reports meeting growth target (≥8.0 points) | **426 / 716 (59.5%)** |
+| Reports meeting both targets | **108 / 716 (15.1%)** |
+
+The correlation was **intentionally programmed into the generator**; it is **not evidence that attendance causes academic improvement** and must not be used to claim real-world program impact. The r² figure only describes an in-sample, single-predictor linear association for these fictional report-level observations; it is not a predictive validation result. Repeated reports from the same grant are not independent observations. Comparing raw growth across quarterly, semiannual, and annual reports is limited by different exposure periods; the small duration adjustment does not constitute a validated common assessment schedule. Likewise, this report-level model cannot identify individual student growth, learning gains per session, subgroup disparities, or causal effects.
+
+**Outcome validation:** The generator checks 716 submitted parent reports and 3,000 grant-month sources; complete 3/6/12-month reporting coverage; positive attendance denominators; attendance ≤ scheduled counts; exactly two metric rows per submitted report; unique outcome IDs and report-metric pairs; foreign keys only to submitted reports; ranges of 0–1 for attendance and 0–20 for growth; exact reconciliation after four-decimal rounding; zero missing actual values; and an exported CSV read-back matching the in-memory result.
 
 ### 3.6 `vw_grant_monthly_ledger` (derived BigQuery view)
 
@@ -187,11 +232,11 @@ A tutor caseload indicator can be `students_served / active_tutors` for active m
 3. Assign 250 grants to these schools (150 one-grant schools, 50 two-grant schools) and distinct grant IDs. Generate per-school program categories **only from that school’s allowed grade-dependent program pool**; prevent repeated program categories for a school. Use NumPy RNG seed `2026` (separate from pandas sampling seed `42`). Generate positive whole-dollar awards in $1,000 increments within the per-program ranges above; then targets, dates, and reporting frequency.
 4. **Completed:** Generate expenditure transactions within funding dates using seed `2027`, seasonal distribution, and integer-cent money; validate award-level caps and CSV round-trip precision.
 5. **Completed:** Generate report obligations from grant frequencies and dates; simulate on-time, late, and unsubmitted scenarios with seed `2028`; calculate status and days late as of `2026-11-01`; export and reload for validation.
-6. **Planned:** Generate monthly operations for all 12 months per grant. Derive sensible staffing and student-session counts, including seasonality and no-session months.
-7. **Planned:** Generate two outcome metrics per submitted report, deriving attendance from monthly session counts for the matching period.
+6. **Completed:** Generate 12 monthly operations records for each of 250 grants using seed `2029`; model seasonal staffing, participation, scheduled/attended student-sessions, and explicit no-session months; export and validate 3,000 records.
+7. **Completed:** Generate two outcome metrics for each of 716 submitted reports using seed `2030`; reconcile attendance to the report's grant-month session counts, simulate attendance-associated assessment growth, and validate 1,432 records.
 8. Run all clean-data checks **before** writing each validated output. Keep a separate, deterministic injected-error copy for pipeline demonstrations.
 
-All generated IDs are stable, and rerunning with identical inputs and seed should produce identical **data and row order**. Generator should not silently depend on today's date, mutable file ordering, or global random state.
+All generated IDs are stable, and rerunning with identical inputs and seeds should produce identical **data and row order**. The compliance evaluation date is fixed at `2026-11-01`, rather than calculated from today's date. The outcomes generator sorts submitted reports by `report_id` before generating its random values; keep upstream input ordering stable when regenerating the other datasets.
 
 ## 5. Business rules and validation matrix
 
@@ -207,11 +252,13 @@ All generated IDs are stable, and rerunning with identical inputs and seed shoul
 | DQ-08 | `submission_date` is NULL or after `period_end`; no logically impossible chronology | Temporal | Flag invalid submissions |
 | DQ-09 | Student/tutor/session counts are nonnegative whole numbers; attended <= scheduled | Operational-data quality | Reject invalid measurements |
 | DQ-10 | For active months: tutors > 0, served > 0, scheduled > 0; no-session months have zeros | Consistency | Flag missing/contradictory reports |
-| DQ-11 | Attendance outcome equals session-weighted rate for matching report period, allowing 0.001 tolerance | Cross-table reconciliation | Flag mismatches |
+| DQ-11 | Attendance outcome equals the report-period session-weighted rate after rounding to four decimal places (absolute deviation ≤0.00005) | Cross-table reconciliation | Flag mismatches |
 | DQ-12 | Total monthly ledger spending reconciles to raw expenditure totals by grant | Cross-table reconciliation | Flag mismatch |
 | DQ-13 | Every `College & Career Readiness` award belongs to a school whose NCES `highest_grade` is `9th Grade`, `10th Grade`, `11th Grade`, or `12th Grade`; program categories are unique within a school | Business eligibility | Reject/flag invalid grant assignment |
 | DQ-14 | Grant awards match their program-specific bounds and are integer multiples of $1,000 | Financial business rule | Reject invalid award |
 | DQ-15 | Report status and `days_late` agree with dates and `as_of_date`; no duplicate grant-period obligations | Compliance consistency | Flag incorrectly classified or duplicate reports |
+| DQ-16 | Each submitted report has the two expected outcome metrics; unsubmitted reports have none; report-metric pairs are unique | Outcome completeness/referential | Flag missing, extra, or orphaned outcome records |
+| DQ-17 | Attendance is bounded 0–1 with unit `ratio` and target 0.90; growth is bounded 0–20 with unit `points` and target 8.0; no NULL actuals in current baseline | Outcome value/metadata | Reject invalid metric-unit or value combinations |
 | OPS-01 | Total expenditures exceed authorized award | Financial exception | Alert finance reviewer; not necessarily a malformed record |
 | OPS-02 | Report is overdue as of selected snapshot | Compliance exception | Alert grants manager |
 | OPS-03 | Students served per tutor > 30 in an active month | Capacity-review alert | Flag for investigation; **not** assert safety/legal violation |
@@ -239,29 +286,32 @@ Overdue submissions are naturally generated operational exceptions; they are not
 **Completed generated files (clean synthetic baseline):**
 
 ```text
-data/synthetic/synthetic_grants.csv          # 250 rows; 9 columns
-data/synthetic/synthetic_expenditures.csv    # 3,238 rows; 5 columns
-data/synthetic/synthetic_reports.csv         # 775 rows; 9 columns
+data/synthetic/synthetic_grants.csv            # 250 rows; 9 columns
+data/synthetic/synthetic_expenditures.csv      # 3,238 rows; 5 columns
+data/synthetic/synthetic_reports.csv           # 775 rows; 9 columns
+data/synthetic/synthetic_monthly_operations.csv # 3,000 rows; 8 columns
+data/synthetic/synthetic_outcomes.csv          # 1,432 rows; 6 columns
 ```
 
 **Generators:**
 
 ```text
-src/04_generate_synthetic_data.py             # Grants, pandas seed 42; NumPy seed 2026
-src/05_generate_synthetic_expenditures.py     # Expenditure transactions, seed 2027
-src/06_generate_synthetic_reports.py          # Reporting obligations/compliance, seed 2028
+src/04_generate_synthetic_data.py              # Grants, pandas seed 42; NumPy seed 2026
+src/05_generate_synthetic_expenditures.py      # Expenditure transactions, seed 2027
+src/06_generate_synthetic_reports.py           # Reporting obligations/compliance, seed 2028
+src/07_generate_synthetic_monthly_operations.py # Monthly activities, seed 2029
+src/08_generate_synthetic_outcomes.py          # Student outcomes, seed 2030
 ```
 
-**Planned files/layers:**
+**Planned files/layers (not part of the validated baseline):**
 
 ```text
-data/synthetic/synthetic_monthly_operations.csv
-data/synthetic/synthetic_outcomes.csv
-
 data/synthetic/incoming/                  # Separate deliberately modified/error examples
 data/validation/synthetic_quality_issues.csv
 data/validation/synthetic_operational_alerts.csv
 ```
+
+**Clean synthetic baseline total:** **8,695 records across five datasets**. The reference NCES table is separate and contains 2,577 real school records.
 
 The current baseline CSVs live directly under `data/synthetic/`; any future `clean/` curated subfolder would be an optional explicit reorganization, **not the current export location**.
 
@@ -269,14 +319,14 @@ The current baseline CSVs live directly under `data/synthetic/`; any future `cle
 
 **Repository documentation:** This file specifies schemas and rules. Extend the main data dictionary or add a synthetic dictionary as remaining tables are implemented.
 
-**Current Milestone 3 progress: 3 of 5 synthetic source datasets generated, exported, and validated** (grants, expenditures, compliance reports). Monthly operations and outcomes remain planned. This milestone is **not yet fully complete**.
+**Current Milestone 3 progress: all 5 of 5 synthetic source datasets generated, exported, validated, and present in the repository.** Core dataset generation is complete. Planned anomaly injection, SQL validation queries, the derived BigQuery monthly ledger, and README/dashboard presentation remain separate follow-on tasks.
 
 **Milestone 3 acceptance criteria:**
 
-- [ ] Five clean synthetic source tables generated reproducibly, with all specified columns and types.
-- [ ] Exactly 200 selected real school IDs, 250 grants, and 3,000 unique monthly rows.
-- [ ] All baseline primary/foreign-key, grade/program eligibility, date, financial, session-count, and reconciliation checks pass.
-- [ ] The validated baseline is distinct from incoming injected-error files.
+- [x] Five clean synthetic source tables generated reproducibly, with all specified columns and types.
+- [x] Exactly 200 selected real school IDs, 250 grants, and 3,000 unique monthly rows.
+- [x] Baseline generator-level primary/foreign-key, grade/program eligibility, date, financial, session-count, and attendance reconciliation checks pass.
+- [x] Clean baseline CSVs are maintained separately; planned injected-error files have not yet been produced.
 - [ ] Seeded anomalies are individually detected and classified as data-quality errors or operational exceptions.
 - [ ] The derived monthly view has one row per grant-month and reconciles monthly spending to expenditures.
 - [ ] README/dashboard clearly label grant amounts, expenditures, reports, staffing, and outcomes as **synthetic**; avoid implying findings about actual schools.
@@ -289,3 +339,6 @@ The current baseline CSVs live directly under `data/synthetic/`; any future `cle
 - The ledger tracks **expenses**, not cash disbursements. A future cash-flow model would need a separate disbursement table.
 - A 2025–26 single-year portfolio supports retrospective reporting; a later second cohort (FY2027) could support actively upcoming deadlines and multiyear trends as of November 2026.
 - No personally identifiable student or staff data will be generated.
+- Student outcomes are **fictional report-level measurements**, not individual pre/post scores; the attendance–growth association is an explicit feature of the simulation rather than an observed effect. The model omits assessment instruments, baseline achievement, subject/grade stratification, student-level engagement, demographic covariates, and statistical uncertainty around outcomes.
+- A common eight-point growth target applies to quarterly, semiannual, and annual reports even though a length-of-period adjustment is simulated. Cross-period comparisons are illustrative only, not educationally standardized. The growth bounds of 0–20 exclude negative academic change by construction.
+- Outcome coverage is conditional on a submitted report. The 59 unsubmitted reports and four grants without any submitted reports are **missing reported outcomes**, never evidence of zero performance.
