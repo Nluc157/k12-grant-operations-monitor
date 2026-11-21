@@ -1,4 +1,4 @@
-# Automated Data Quality Gatekeeper — Milestone 5
+# Automated Data Quality Gatekeeper 
 
 ## What this demo establishes
 
