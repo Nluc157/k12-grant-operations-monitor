@@ -222,3 +222,6 @@ __marimo__/
 .DS_Store
 
 .DS_Store
+
+# Generated data-quality demonstration outputs
+data/quality_demo/
