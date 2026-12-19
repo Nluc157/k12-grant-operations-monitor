@@ -89,6 +89,25 @@ The following findings are based exclusively on the simulated operational datase
 
 **Financial performance:** Use spending trends, remaining balances, and utilization metrics together to guide review. Low utilization alone does not establish a financial problem; grant timing and planned activities also matter.
 
+## Stakeholder Report & Actionable Insights
+
+A professional stakeholder report translates the project's financial, compliance, tutoring operations, and academic outcomes data into actionable recommendations for hypothetical K–12 grant administrators.
+
+**Deliverables:**
+- [Stakeholder Report (PDF)](docs/stakeholder_report.pdf)
+- [Stakeholder Report (Markdown)](docs/stakeholder_report.md)
+- [Supporting SQL Analysis](sql/stakeholder_insights.sql)
+
+### Key Findings
+
+- **Grant compliance:** 54 of 250 grants require reporting follow-up, including five grants with multiple overdue reports.
+- **Financial performance:** $29.31M of $36.71M in awarded funding has been spent (79.8% utilization).
+- **County-level reporting:** Pima County has a 12.3% overdue reporting rate compared with 7.1% in Maricopa County.
+- **Tutoring outcomes:** 87.0% of scheduled sessions were attended, while 59.5% of submitted-report academic growth metrics met their targets.
+- **Program comparisons:** Growth target attainment ranges from 45.9% to 68.0% across program areas.
+
+All findings involving grant operations, expenditures, compliance, tutoring, and outcomes are based on synthetic data. They do not represent actual Arizona school performance.
+
 ## Data and Methodology
 
 ### Architecture
