@@ -149,7 +149,14 @@ Grants reference schools via `school_id`; expenditures, reports, and monthly ope
 
 BigQuery is used for referential-integrity checks, financial reconciliation, report-level attendance reconciliation, aggregation, and dashboard-ready analytical views. Grant-level and grant-month-level metrics are kept at appropriate grains to avoid double-counting when joining tables. Portfolio-level rates use aggregate numerators and denominators rather than unweighted averages of grant percentages.
 
-See [`sql/bigquery_grant_operations.sql`](sql/bigquery_grant_operations.sql) for the validation queries and six foundational view definitions. Additional dashboard-specific BigQuery views will be added to the repository in the final reproducibility review.
+The repository includes 10 documented BigQuery analytical views:
+
+- [Core Grant Operations SQL](sql/bigquery_grant_operations.sql) — Six foundational views covering financial performance, compliance, tutoring operations, academic outcomes, and the unified grant portfolio.
+- [NCES Open Schools View](sql/08_create_open_schools_view.sql) — Reusable school-reference view.
+- [Dashboard Views](sql/dashboard_views.sql) — Three additional views supporting the interactive Looker Studio dashboard.
+- [Stakeholder Insight Queries](sql/stakeholder_insights.sql) — SQL analyses supporting actionable management recommendations.
+
+For complete BigQuery setup instructions, including source table schemas, view creation order, and validation queries, see the [BigQuery Setup Guide](docs/bigquery_setup.md).
 
 ## Automated Data Quality Gatekeeper
 
@@ -219,7 +226,9 @@ python -m pytest -v tests/test_quality_gatekeeper.py
 
 Generated demonstration files are saved locally in `data/quality_demo/`, which is intentionally excluded from version control. Original source datasets remain unchanged.
 
-To regenerate the baseline synthetic datasets, run the Python scripts numbered `01` through `08` in sequence using the original NCES extract. To recreate the cloud analytics environment, load the six baseline tables into a BigQuery dataset with appropriate field types (including string school identifiers), adapt the project and dataset references in the SQL, and create the analytical views. The final dashboard-specific SQL and detailed cloud setup instructions remain part of the reproducibility review.
+To regenerate the baseline synthetic datasets, run Python scripts `01` through `08` in sequence using the original NCES extract.
+
+To reproduce the BigQuery analytical environment, follow the [BigQuery Setup Guide](docs/bigquery_setup.md). It documents the six source tables, required schemas, SQL view dependencies, creation order, and validation checks against expected synthetic portfolio results.
 
 ## Limitations and Next Steps
 
